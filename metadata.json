@@ -1,0 +1,6 @@
+{
+  "name": "단행본 편찬실",
+  "description": "유튜브 영상들을 Gemini 영상 입력으로 분석해 압축 노트를 저장하고, 선택한 주제별 세로 A4 단행본(.docx)으로 엮어내는 편찬 작업실입니다.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
