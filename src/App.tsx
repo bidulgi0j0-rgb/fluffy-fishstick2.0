@@ -46,6 +46,8 @@ import {
 } from './utils/storage';
 import { triggerBlobDownload } from './utils/docxExport';
 import { buildThumbnailUrl, buildVideoSegments, parseYouTubeUrlLines } from './utils/youtube';
+import { runOrderedVideoPool } from './utils/collection';
+import { createStorageBatch } from './utils/storageBatch';
 import { LinkCollectorSection } from './components/LinkCollectorSection';
 import { LibrarySection } from './components/LibrarySection';
 import { TokenQuotaPanel } from './components/TokenQuotaPanel';
@@ -99,34 +101,27 @@ export default function App() {
   const domainsRef = useRef(domains);
   const unitsRef = useRef(units);
   const tokenRef = useRef(tokenUsage);
+  const storageBatchRef = useRef<ReturnType<typeof createStorageBatch> | null>(null);
+  if (!storageBatchRef.current) {
+    storageBatchRef.current = createStorageBatch((snapshot) => {
+      saveRawUrls(snapshot.rawUrls);
+      saveVideos(snapshot.videos as Record<string, VideoRecord>);
+      saveDomains(snapshot.domains as Record<string, DomainCategory>);
+      saveUnits(snapshot.units as ContentUnit[]);
+      saveBooks(snapshot.books as BookRecord[]);
+      saveTokenUsage(snapshot.tokenUsage as TokenUsageState);
+    });
+  }
+  const storageBatch = storageBatchRef.current;
+  useEffect(() => storageBatch.attach(), [storageBatch]);
 
   useEffect(() => {
     videosRef.current = videos;
-    saveVideos(videos);
-  }, [videos]);
-
-  useEffect(() => {
     domainsRef.current = domains;
-    saveDomains(domains);
-  }, [domains]);
-
-  useEffect(() => {
     unitsRef.current = units;
-    saveUnits(units);
-  }, [units]);
-
-  useEffect(() => {
-    saveBooks(books);
-  }, [books]);
-
-  useEffect(() => {
     tokenRef.current = tokenUsage;
-    saveTokenUsage(tokenUsage);
-  }, [tokenUsage]);
-
-  useEffect(() => {
-    saveRawUrls(rawUrls);
-  }, [rawUrls]);
+    storageBatch.schedule({ rawUrls, videos, domains, units, books, tokenUsage });
+  }, [rawUrls, videos, domains, units, books, tokenUsage, storageBatch]);
 
   useEffect(() => {
     fetch('/api/status')
@@ -224,10 +219,11 @@ export default function App() {
     pauseRequestedRef.current = false;
 
     try {
-      for (const item of targetItems) {
-        if (pauseRequestedRef.current) break;
-        if (hasQuotaReached(tokenRef.current)) break;
-        if (videosRef.current[item.videoId]?.status === 'completed') continue;
+      const initialCompleted = targetItems.filter(item => ['completed', 'failed'].includes(videosRef.current[item.videoId]?.status || '')).map(item => item.videoId);
+      await runOrderedVideoPool(targetItems, initialCompleted, 3, () => pauseRequestedRef.current, () => hasQuotaReached(tokenRef.current), async (item) => {
+        if (pauseRequestedRef.current) return 'paused';
+        if (hasQuotaReached(tokenRef.current)) return 'quota';
+        if (['completed', 'failed'].includes(videosRef.current[item.videoId]?.status || '')) return 'completed';
 
         setActiveVideoId(item.videoId);
         setActiveStepLabel('메타·1차 분류');
@@ -283,7 +279,7 @@ export default function App() {
           }
           if (preData.isQuotaError) {
             markQuotaStop(preData.errorReason || 'API 토큰 한도에 도달했습니다.');
-            break;
+            return 'quota';
           }
           if (preData.preDomain) {
             preDomain = preData.preDomain;
@@ -292,7 +288,8 @@ export default function App() {
           // Non-fatal: continue directly to video analysis
         }
 
-        if (pauseRequestedRef.current || hasQuotaReached(tokenRef.current)) break;
+        if (pauseRequestedRef.current) return 'paused';
+        if (hasQuotaReached(tokenRef.current)) return 'quota';
 
         // Step 3: Full video input -> atomic ContentUnit extraction (segment if long)
         const existingSubtopics = Array.from(new Set(unitsRef.current.map((u) => u.subtopic))).slice(0, 80);
@@ -307,6 +304,8 @@ export default function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               videoId: item.videoId,
+              title: videoTitle !== item.videoId ? videoTitle : undefined,
+              durationSeconds,
               isShort: item.isShort,
               preDomain,
               existingDomains: Object.keys(domainsRef.current),
@@ -359,7 +358,7 @@ export default function App() {
             if (segResult.isQuotaError) {
               markQuotaStop(segResult.errorReason || 'API 토큰 한도에 도달했습니다.');
               quotaStopped = true;
-              break;
+              return 'quota';
             }
             if (segResult.status === 'completed' && segResult.units) {
               rawUnits.push(...segResult.units);
@@ -412,9 +411,7 @@ export default function App() {
           }
         }
 
-        if (quotaStopped) {
-          break;
-        }
+        if (quotaStopped) return 'quota';
 
         const now = new Date().toISOString();
         if (rawUnits.length > 0) {
@@ -461,6 +458,7 @@ export default function App() {
           const nextVideos = { ...videosRef.current, [item.videoId]: record };
           videosRef.current = nextVideos;
           setVideos(nextVideos);
+          return 'completed';
         } else {
           const failedRecord: VideoRecord = {
             videoId: item.videoId,
@@ -481,8 +479,9 @@ export default function App() {
           const nextVideos = { ...videosRef.current, [item.videoId]: failedRecord };
           videosRef.current = nextVideos;
           setVideos(nextVideos);
+          return 'failed';
         }
-      }
+      }, () => {}, true);
     } finally {
       setIsCollecting(false);
       setActiveVideoId(null);
@@ -682,6 +681,7 @@ export default function App() {
   };
 
   const handleExportBackup = () => {
+    storageBatch.flush();
     const payload = exportLibraryBackup(rawUrls, videos, domains, units, books, tokenUsage);
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const dateStamp = new Date().toISOString().slice(0, 10);

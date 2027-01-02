@@ -435,6 +435,8 @@ app.post('/api/preclassify-video', async (req, res) => {
 
 const analyzeSchema = z.object({
   videoId: z.string().regex(VIDEO_ID_REGEX),
+  title: z.string().max(300).optional(),
+  durationSeconds: z.number().positive().max(86400).optional(),
   isShort: z.boolean().optional(),
   preDomain: z.string().max(60).optional(),
   existingDomains: z.array(z.string().max(60)).max(40).optional(),
@@ -520,9 +522,11 @@ app.post('/api/analyze-video', async (req, res) => {
     return;
   }
 
-  const { videoId, isShort, preDomain, segment, existingDomains, existingSubtopics } = parsed.data;
+  const { videoId, title, durationSeconds, isShort, preDomain, segment, existingDomains, existingSubtopics } = parsed.data;
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const meta = await fetchVideoMetadata(videoId);
+  const meta = title || durationSeconds
+    ? { ...(title ? { title } : {}), ...(durationSeconds ? { durationSeconds } : {}), thumbnailUrl: buildThumbnailUrl(videoId) }
+    : await fetchVideoMetadata(videoId);
 
   const domainsHint =
     existingDomains && existingDomains.length > 0

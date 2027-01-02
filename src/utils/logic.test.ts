@@ -1,3 +1,5 @@
+import { createStorageBatch } from './storageBatch';
+import { runOrderedVideoPool } from './collection';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { INITIAL_YOUTUBE_URLS } from '../data/initialUrls';
@@ -396,3 +398,33 @@ test('renameDomain updates domains, units, videos, books and merges cleanly on d
   assert.equal(r3.units.filter((u) => u.domain === '실행 시스템').length, 2);
 });
 
+
+
+test('video worker pool keeps records and persistence in source order at widths 2 and 3', async () => {
+  for (const width of [2, 3]) {
+    const ids = Array.from({ length: 190 }, (_, i) => `v${i}`);
+    let active = 0;
+    let peak = 0;
+    const committed: string[] = [];
+    await runOrderedVideoPool(ids.map(videoId => ({ videoId })), [], width, () => false, () => false,
+      async ({ videoId }) => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise(resolve => setTimeout(resolve, Number(videoId.slice(1)) % 3));
+        active--;
+        return Number(videoId.slice(1)) % 17 === 0 ? 'failed' : 'completed';
+      }, checkpoint => committed.push(...checkpoint.completed), true);
+    assert.equal(peak, width);
+    assert.deepEqual(committed, ids);
+  }
+});
+
+test('v2 localStorage writers are batched and pagehide flushes the newest snapshot', async () => {
+  const writes: string[] = [];
+  const batch = createStorageBatch(snapshot => writes.push(snapshot.rawUrls), 60_000);
+  batch.schedule({ rawUrls: 'first', videos: {}, domains: {}, units: [], books: [], tokenUsage: {} });
+  batch.schedule({ rawUrls: 'latest', videos: {}, domains: {}, units: [], books: [], tokenUsage: {} });
+  assert.deepEqual(writes, []);
+  assert.equal(batch.flush(), true);
+  assert.deepEqual(writes, ['latest']);
+});
